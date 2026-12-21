@@ -49,7 +49,7 @@ echo "ok: keycloak-build (kc.sh build) on the first install clears the marker"
 
 # 4. upgrade: the host's files stay, the old build goes, a new build works
 conf_sum=$(sha256sum /opt/keycloak/conf/keycloak.conf)
-dpkg -i "$new" 2>&1 | tail -5
+apt-get install -y -qq --reinstall "$new" 2>&1 | tail -5   # apt, so that the new dependency (curl) is pulled in
 [ "$(dpkg-query -W -f '${Version}' keycloak)" = "$(dpkg-deb -f "$new" Version)" ]
 [ "$(sha256sum /opt/keycloak/conf/keycloak.conf)" = "$conf_sum" ] && grep -q host-marker-123 /opt/keycloak/conf/keycloak.conf
 [ "$(sha256sum /opt/keycloak/providers/host-provider.jar)" = "$jar_sum" ]
@@ -64,4 +64,7 @@ keycloak-build >/tmp/build2.log 2>&1 || { tail -30 /tmp/build2.log; exit 1; }
 [ ! -e /opt/keycloak/needs-build ]
 v=$(runuser -u keycloak -- /opt/keycloak/bin/kc.sh --version 2>&1 | tail -3); echo "$v"; echo "$v" | grep -q "$exp"
 ! pgrep -f quarkus >/dev/null
+
+# 6. opt-in add-ons (keycloak-extensions): own script
+bash "$(dirname "$0")/test-extensions.sh" "$exp"
 echo KEYCLOAK TESTS PASSED

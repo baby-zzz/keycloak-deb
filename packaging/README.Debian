@@ -36,6 +36,27 @@ The package refuses to install over a directory it does not own (stale jars of t
 An existing /etc/systemd/system/keycloak.service wins over the package's unit in /usr/lib/systemd/system; compare them,
 then keep it, or delete it and put differences (JAVA_HOME, listen address) in a drop-in.
 
+Add-ons (/etc/keycloak/extensions.d)
+------------------------------------
+Optional provider jars and themes, installed only when you opt in. One file per add-on, root-owned 0644:
+    /etc/keycloak/extensions.d/<name>.conf
+        name=<name>                 ([a-z0-9-]+, equals the file name)
+        url=https://... or file:///absolute/path
+        sha256=<64 hex>             (of the .tar.gz)
+        built_for=<keycloak version>   (must equal /opt/keycloak/version.txt)
+        credentials=/root-only/file    (optional: one HTTP header line, e.g. "Authorization: Bearer ...", passed to curl
+                                        as -H @file; never on a command line or in a log)
+The .tar.gz holds MANIFEST (name=, built-for=, commit=, one "<sha256>  <path>" line per file), providers/*.jar and
+themes/<theme>/...; nothing else. Links, absolute paths and ".." are refused before extraction.
+    keycloak-extensions sync [--restart] [--dry-run]   download, verify, install, run keycloak-build once if anything changed
+    keycloak-extensions status                         per add-on: sha256, built_for, do the files match the MANIFEST
+sync checks everything first and swaps the files at the end; any failure leaves the previous files in place. It removes
+what the add-on's previous version installed (/var/lib/keycloak-extensions/<name>.list), never overwrites another
+add-on's file, and removes the files of an add-on whose conf you deleted. Keycloak must be stopped, or use --restart.
+An apt upgrade of keycloak never touches providers/, themes/, extensions.d/ or the lists, and never runs sync: the same
+add-ons stay until you update the conf (new url, sha256, built_for) and run sync. keycloak-build warns for each conf
+whose built_for differs from the installed version.
+
 Hold it back from unattended upgrades
 -------------------------------------
 /etc/apt/preferences.d/keycloak-hold:

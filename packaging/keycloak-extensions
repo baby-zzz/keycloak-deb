@@ -1,0 +1,509 @@
+#!/bin/bash
+# keycloak-extensions: opt-in add-ons (provider jars and themes) for the keycloak package.
+#   keycloak-extensions sync [--restart] [--dry-run]
+#   keycloak-extensions status
+# Reads /etc/keycloak/extensions.d/<name>.conf; see /usr/share/doc/keycloak/README.Debian ("Add-ons").
+# Nothing here runs by itself: not on install, not on upgrade. Secrets (a credentials header file) are passed to
+# curl as "-H @file", never on a command line, and never logged; a URL is logged without its query string.
+set -u
+set -o pipefail
+export LC_ALL=C
+umask 022
+
+KC=/opt/keycloak
+CONF_DIR=/etc/keycloak/extensions.d
+STATE_DIR=/var/lib/keycloak-extensions
+CACHE_DIR=/var/cache/keycloak-extensions
+LOCK=/run/lock/keycloak-extensions.lock
+HEALTH_URL=http://127.0.0.1:8080/realms/master/.well-known/openid-configuration
+READY_TIMEOUT=180
+
+W=""
+log() { printf '%s\n' "keycloak-extensions: $*"; logger -t keycloak-extensions -- "$*" 2>/dev/null || true; }
+err() { printf '%s\n' "keycloak-extensions: ERROR: $*" >&2; logger -t keycloak-extensions -p user.err -- "ERROR: $*" 2>/dev/null || true; }
+die() { err "$*"; exit 1; }
+cleanup() { if [ -n "$W" ] && [ -d "$W" ]; then rm -rf -- "${W:?}"; fi; return 0; }
+trap cleanup EXIT
+
+usage() { echo "usage: keycloak-extensions sync [--restart] [--dry-run] | status" >&2; exit 2; }
+
+# ---------------------------------------------------------------- helpers
+trim() { local s=$1; s=${s#"${s%%[![:space:]]*}"}; s=${s%"${s##*[![:space:]]}"}; printf '%s' "$s"; }
+sha_of() { sha256sum -- "$1" | cut -d' ' -f1; }
+url_for_log() { local u=$1; printf '%s' "${u%%[?#]*}"; }
+# version.txt holds "Keycloak - Version 26.8.4"; a bare "26.8.4" is accepted too
+kc_version() {
+  local v; v=$(head -n1 "$KC/version.txt" 2>/dev/null) || return 1
+  v=$(trim "$v"); v=${v##* }
+  [[ $v =~ ^[0-9A-Za-z][0-9A-Za-z.+_-]*$ ]] || return 1
+  printf '%s' "$v"
+}
+
+# one path component of an add-on file: allowed characters, and never "." or ".."
+valid_component() { [[ $1 =~ ^[A-Za-z0-9._@+-]+$ ]] && [ "$1" != . ] && [ "$1" != .. ]; }
+# a regular file of an add-on: providers/<x>.jar or themes/<theme>/<path...>
+valid_file_rel() {
+  local rel=$1 c rest
+  case $rel in
+    providers/*)
+      rest=${rel#providers/}
+      valid_component "$rest" && [[ $rest == *.jar ]] && return 0
+      return 1 ;;
+    themes/*/*)
+      rest=${rel#themes/}
+      local IFS=/
+      for c in $rest; do valid_component "$c" || return 1; done
+      return 0 ;;
+  esac
+  return 1
+}
+valid_dir_rel() {
+  local rel=$1 c rest
+  case $rel in
+    themes/*)
+      rest=${rel#themes/}
+      local IFS=/
+      for c in $rest; do valid_component "$c" || return 1; done
+      return 0 ;;
+  esac
+  return 1
+}
+dest_of() { printf '%s/%s' "$KC" "$1"; }
+
+# a path under providers/ or themes/ that a list may name (nothing else is ever deleted)
+safe_abs() {
+  local p=$1
+  [[ $p == "$KC"/providers/* || $p == "$KC"/themes/* ]] || return 1
+  [[ $p == *'/../'* || $p == */.. || $p == *'/./'* || $p == */. || $p == *'//'* ]] && return 1
+  return 0
+}
+
+# ---------------------------------------------------------------- conf
+declare -A C_URL C_SHA C_BUILT C_CRED
+CONF_NAMES=()
+
+read_conf() { # file; fills the C_* maps; returns 1 with a message when invalid
+  local f=$1 base line key val st mode
+  base=$(basename -- "$f" .conf)
+  [[ $base =~ ^[a-z0-9-]+$ ]] || { err "$f: the file name must be <name>.conf with name [a-z0-9-]+"; return 1; }
+  { [ -f "$f" ] && [ ! -L "$f" ]; } || { err "$f: not a regular file"; return 1; }
+  st=$(stat -c '%u %a' -- "$f") || return 1
+  [ "${st%% *}" = 0 ] || { err "$f: must be owned by root"; return 1; }
+  mode=${st##* }
+  (( (8#$mode & 8#022) == 0 )) || { err "$f: must not be writable by group or others (0644)"; return 1; }
+  local -A seen=()
+  local name='' url='' sha='' built='' cred=''
+  while IFS= read -r line || [ -n "$line" ]; do
+    line=$(trim "${line%$'\r'}")
+    [ -z "$line" ] && continue
+    [[ $line == '#'* ]] && continue
+    [[ $line =~ ^([a-z_0-9]+)=(.*)$ ]] || { err "$f: bad line (expected key=value)"; return 1; }
+    key=${BASH_REMATCH[1]}; val=$(trim "${BASH_REMATCH[2]}")
+    [ -z "${seen[$key]:-}" ] || { err "$f: $key given twice"; return 1; }
+    seen[$key]=1
+    case $key in
+      name) name=$val ;; url) url=$val ;; sha256) sha=$val ;; built_for) built=$val ;; credentials) cred=$val ;;
+      *) err "$f: unknown key '$key'"; return 1 ;;
+    esac
+  done < "$f"
+  [ "$name" = "$base" ] || { err "$f: name='$name' must equal the file's base name '$base'"; return 1; }
+  [ -n "$url" ] || { err "$f: url is required"; return 1; }
+  if [[ $url =~ ^https://[^/?#@[:space:]]+([/?#][^[:space:][:cntrl:]]*)?$ ]]; then :
+  elif [[ $url =~ ^file:///[^[:space:][:cntrl:]?#]*[^/[:space:]?#]$ ]]; then
+    case $url in *'/../'*|*/..|*'/./'*) err "$f: file:// URL must not contain . or .. components"; return 1 ;; esac
+  else err "$f: url must be https://... (no user info) or file:///absolute/path"; return 1
+  fi
+  sha=${sha,,}
+  [[ $sha =~ ^[0-9a-f]{64}$ ]] || { err "$f: sha256 must be 64 hex digits"; return 1; }
+  [[ $built =~ ^[0-9A-Za-z][0-9A-Za-z.+_-]*$ ]] || { err "$f: built_for is required (a Keycloak version)"; return 1; }
+  if [ -n "$cred" ]; then [[ $cred =~ ^/[^[:space:][:cntrl:]]+$ ]] || { err "$f: credentials must be an absolute path"; return 1; }; fi
+  C_URL[$name]=$url; C_SHA[$name]=$sha; C_BUILT[$name]=$built; C_CRED[$name]=$cred
+  CONF_NAMES+=("$name")
+  return 0
+}
+
+load_confs() { # all confs, in name order; any invalid conf aborts the run
+  local f bad=0
+  CONF_NAMES=()
+  [ -d "$CONF_DIR" ] || return 0
+  for f in "$CONF_DIR"/*.conf; do
+    [ -e "$f" ] || [ -L "$f" ] || continue
+    read_conf "$f" || bad=1
+  done
+  return $bad
+}
+
+# ---------------------------------------------------------------- state
+declare -A OLDLIST   # name -> newline separated absolute paths (the installed files)
+INSTALLED_NAMES=()
+load_state() {
+  local f n p
+  INSTALLED_NAMES=()
+  for f in "$STATE_DIR"/*.list; do
+    [ -f "$f" ] || continue
+    n=$(basename -- "$f" .list)
+    [[ $n =~ ^[a-z0-9-]+$ ]] || continue
+    OLDLIST[$n]=""
+    while IFS= read -r p || [ -n "$p" ]; do
+      [ -z "$p" ] && continue
+      if safe_abs "$p"; then OLDLIST[$n]+="$p"$'\n'; else err "ignoring an unsafe path in $f"; fi
+    done < "$f"
+    INSTALLED_NAMES+=("$n")
+  done
+}
+state_get() { sed -n "s/^$2=//p" "$STATE_DIR/$1.state" 2>/dev/null | head -n1; }
+
+# does the installed add-on equal its saved MANIFEST? sets VF_TOTAL VF_BAD VF_MISSING
+VF_TOTAL=0 VF_BAD=0 VF_MISSING=0
+verify_installed() {
+  local n=$1 m="$STATE_DIR/$1.manifest" line h rel d
+  VF_TOTAL=0 VF_BAD=0 VF_MISSING=0
+  [ -f "$m" ] || { VF_MISSING=1; return 1; }
+  while IFS= read -r line || [ -n "$line" ]; do
+    [[ $line =~ ^([0-9a-f]{64})\ \ (.+)$ ]] || continue
+    h=${BASH_REMATCH[1]}; rel=${BASH_REMATCH[2]}
+    valid_file_rel "$rel" || continue
+    d=$(dest_of "$rel"); VF_TOTAL=$((VF_TOTAL+1))
+    if [ ! -f "$d" ] || [ -L "$d" ]; then VF_MISSING=$((VF_MISSING+1))
+    elif [ "$(sha_of "$d")" != "$h" ]; then VF_BAD=$((VF_BAD+1)); fi
+  done < "$m"
+  [ $VF_BAD -eq 0 ] && [ $VF_MISSING -eq 0 ] && [ $VF_TOTAL -gt 0 ]
+}
+
+# ---------------------------------------------------------------- download and checks
+fetch() { # name -> $CACHE_DIR/<sha>.tar.gz, verified. No redirects are followed (a credentials header must not travel on).
+  local n=$1 url=${C_URL[$1]} sha=${C_SHA[$1]} cred=${C_CRED[$1]} dest tmp got
+  dest="$CACHE_DIR/$sha.tar.gz"
+  if [ -f "$dest" ] && [ ! -L "$dest" ] && [ "$(sha_of "$dest")" = "$sha" ]; then
+    log "$n: using the cached download $sha.tar.gz"; return 0
+  fi
+  rm -f -- "$dest"
+  tmp=$(mktemp "$CACHE_DIR/.dl.XXXXXX") || return 1
+  local -a args=(curl -q --fail --silent --show-error --globoff --tlsv1.2 --proto '=https,file' --max-time 600
+                 --connect-timeout 30 --max-filesize 1073741824 --output "$tmp" --url "$url")
+  if [[ $url == https://* ]] && [ -n "$cred" ]; then
+    local st line
+    { [ -f "$cred" ] && [ ! -L "$cred" ]; } || { err "$n: the credentials file is not a regular file"; rm -f -- "$tmp"; return 1; }
+    st=$(stat -c '%u %a' -- "$cred")
+    { [ "${st%% *}" = 0 ] && (( (8#${st##* } & 8#077) == 0 )); } || { err "$n: the credentials file must be root-owned with no access for group or others (0600)"; rm -f -- "$tmp"; return 1; }
+    if [ "$(grep -c . "$cred")" != 1 ]; then err "$n: the credentials file must hold exactly one HTTP header line"; rm -f -- "$tmp"; return 1; fi
+    line=$(grep . "$cred")
+    [[ $line =~ ^[A-Za-z0-9-]+:\ ?[^[:cntrl:]]+$ ]] || { err "$n: the credentials file does not hold an HTTP header line (Name: value)"; rm -f -- "$tmp"; return 1; }
+    args+=(-H "@$cred")
+  fi
+  log "$n: downloading $(url_for_log "$url")"
+  "${args[@]}" || { err "$n: download failed"; rm -f -- "$tmp"; return 1; }
+  got=$(sha_of "$tmp")
+  if [ "$got" != "$sha" ]; then err "$n: sha256 mismatch (conf says $sha, the download is $got): refused"; rm -f -- "$tmp"; return 1; fi
+  chmod 0600 "$tmp" && mv -f -- "$tmp" "$dest"
+}
+
+declare -A M_COMMIT NEWREL
+# validate the tarball's entries, extract to $W/stage/<name>, verify against the MANIFEST
+prepare() { # name
+  local n=$1 tar="$CACHE_DIR/${C_SHA[$1]}.tar.gz" stage="$W/stage/$1" i name t
+  mkdir -p "$stage" "$W/lists"
+  tar --quoting-style=escape -tzf "$tar" > "$W/lists/names" 2>/dev/null || { err "$n: not a readable .tar.gz"; return 1; }
+  tar --quoting-style=escape -tvzf "$tar" 2>/dev/null | cut -c1 > "$W/lists/types" || { err "$n: not a readable .tar.gz"; return 1; }
+  local -a names types
+  mapfile -t names < "$W/lists/names"; mapfile -t types < "$W/lists/types"
+  { [ "${#names[@]}" -eq "${#types[@]}" ] && [ "${#names[@]}" -gt 0 ]; } || { err "$n: cannot list the tarball"; return 1; }
+  local -A seen=(); local have_manifest=0
+  for i in "${!names[@]}"; do
+    name=${names[$i]}; t=${types[$i]}
+    [[ $name == ./* ]] && name=${name#./}
+    { [ "$name" = . ] || [ -z "$name" ]; } && continue
+    case $t in -|d) ;; *) err "$n: entry '$name' is a link, device or special file: refused"; return 1 ;; esac
+    if [ "$t" = d ]; then name=${name%/}; fi
+    if [[ $name == /* || $name == *'\'* || $name == *'//'* ]]; then err "$n: unsafe entry name '$name': refused"; return 1; fi
+    [ -z "${seen[$name]:-}" ] || { err "$n: entry '$name' appears twice: refused"; return 1; }
+    seen[$name]=1
+    if [ "$t" = d ]; then
+      [ "$name" = providers ] || [ "$name" = themes ] || valid_dir_rel "$name" || { err "$n: directory '$name' is not allowed (only providers/ and themes/<theme>/): refused"; return 1; }
+    elif [ "$name" = MANIFEST ]; then have_manifest=1
+    else valid_file_rel "$name" || { err "$n: file '$name' is not allowed (only MANIFEST, providers/*.jar, themes/<theme>/...): refused"; return 1; }
+    fi
+  done
+  [ $have_manifest = 1 ] || { err "$n: no MANIFEST in the tarball"; return 1; }
+  tar -xzf "$tar" -C "$stage" --no-same-owner --no-same-permissions --no-overwrite-dir 2>/dev/null || { err "$n: extraction failed"; return 1; }
+  if [ -n "$(find "$stage" -mindepth 1 ! -type f ! -type d -print -quit)" ]; then err "$n: the tarball holds a link or special file: refused"; return 1; fi
+
+  # MANIFEST
+  local line mn='' mb='' mc='' h rel
+  local -A msha=()
+  while IFS= read -r line || [ -n "$line" ]; do
+    [ -z "$line" ] && continue
+    if [[ $line =~ ^name=(.*)$ ]]; then mn=${BASH_REMATCH[1]}
+    elif [[ $line =~ ^built-for=(.*)$ ]]; then mb=${BASH_REMATCH[1]}
+    elif [[ $line =~ ^commit=(.*)$ ]]; then mc=${BASH_REMATCH[1]}
+    elif [[ $line =~ ^([0-9a-f]{64})\ \ (.+)$ ]]; then
+      h=${BASH_REMATCH[1]}; rel=${BASH_REMATCH[2]}
+      valid_file_rel "$rel" || { err "$n: the MANIFEST names a disallowed path '$rel': refused"; return 1; }
+      [ -z "${msha[$rel]:-}" ] || { err "$n: the MANIFEST lists '$rel' twice"; return 1; }
+      msha[$rel]=$h
+    else err "$n: the MANIFEST has an unknown line"; return 1; fi
+  done < "$stage/MANIFEST"
+  [ "$mn" = "$n" ] || { err "$n: the MANIFEST name '$mn' differs from the conf name '$n': refused"; return 1; }
+  [[ $mc =~ ^[A-Za-z0-9._+-]+$ ]] || { err "$n: the MANIFEST has no usable commit="; return 1; }
+  [ "$mb" = "${C_BUILT[$n]}" ] || { err "$n: the MANIFEST says built-for=$mb but the conf says built_for=${C_BUILT[$n]}: refused"; return 1; }
+  [ "${#msha[@]}" -gt 0 ] || { err "$n: the MANIFEST lists no files"; return 1; }
+  local f
+  while IFS= read -r f; do
+    rel=${f#"$stage"/}; [ "$rel" = MANIFEST ] && continue
+    [ -n "${msha[$rel]:-}" ] || { err "$n: file '$rel' is not in the MANIFEST: refused"; return 1; }
+  done < <(find "$stage" -type f | sort)
+  for rel in "${!msha[@]}"; do
+    [ -f "$stage/$rel" ] || { err "$n: the MANIFEST lists '$rel' but the tarball does not hold it: refused"; return 1; }
+    [ "$(sha_of "$stage/$rel")" = "${msha[$rel]}" ] || { err "$n: '$rel' does not match its sha256 in the MANIFEST: refused"; return 1; }
+  done
+  NEWREL[$n]=$(printf '%s\n' "${!msha[@]}" | sort); M_COMMIT[$n]=$mc
+  return 0
+}
+
+path_through_symlink() { # abs dest: is an existing component below $KC a symlink?
+  local p=$1
+  while [ "$p" != "$KC" ] && [ "$p" != / ]; do
+    [ -L "$p" ] && return 0
+    p=$(dirname -- "$p")
+  done
+  return 1
+}
+
+# ---------------------------------------------------------------- swap with rollback
+BK_PATHS=(); CREATED_FILES=(); CREATED_DIRS=()
+CHANGED_NAMES=(); BACKUP_SET=()
+mkd() { local d=$1; [ -d "$d" ] && return 0; mkd "$(dirname -- "$d")" || return 1; mkdir -m 0755 -- "$d" && chown keycloak:keycloak -- "$d" && CREATED_DIRS+=("$d"); }
+rollback_files() {
+  local i p
+  for ((i=${#CREATED_FILES[@]}-1; i>=0; i--)); do rm -f -- "${CREATED_FILES[$i]}"; done
+  for ((i=${#CREATED_DIRS[@]}-1; i>=0; i--)); do rmdir -- "${CREATED_DIRS[$i]}" 2>/dev/null; done
+  for i in "${!BK_PATHS[@]}"; do
+    p=${BK_PATHS[$i]}; mkd "$(dirname -- "$p")"; mv -f -- "$W/bk/$i" "$p"
+  done
+  CREATED_FILES=(); CREATED_DIRS=(); BK_PATHS=()
+}
+swap_files() { # moves the previous files aside, installs the staged ones
+  local p i name rel dest
+  mkdir -p "$W/bk"
+  for p in "${BACKUP_SET[@]}"; do
+    if [ -e "$p" ] || [ -L "$p" ]; then
+      i=${#BK_PATHS[@]}
+      mv -- "$p" "$W/bk/$i" || { err "cannot move $p aside"; rollback_files; return 1; }
+      BK_PATHS+=("$p")
+    fi
+  done
+  for name in "${CHANGED_NAMES[@]}"; do
+    while IFS= read -r rel; do
+      [ -z "$rel" ] && continue
+      dest=$(dest_of "$rel")
+      mkd "$(dirname -- "$dest")" || { err "cannot create the directory of $dest"; rollback_files; return 1; }
+      install -o keycloak -g keycloak -m 0644 -- "$W/stage/$name/$rel" "$dest" || { err "cannot install $dest"; rollback_files; return 1; }
+      CREATED_FILES+=("$dest")
+    done <<< "${NEWREL[$name]}"
+  done
+  return 0
+}
+
+write_state() { # name (a changed add-on), after a successful build
+  local n=$1 rel l="$STATE_DIR/$1.list" m="$STATE_DIR/$1.manifest" s="$STATE_DIR/$1.state"
+  : > "$l.new" || return 1
+  while IFS= read -r rel; do [ -n "$rel" ] && { dest_of "$rel"; echo; } >> "$l.new"; done <<< "${NEWREL[$n]}"
+  sort -o "$l.new" "$l.new" || return 1
+  cp -- "$W/stage/$n/MANIFEST" "$m.new" || return 1
+  printf 'sha256=%s\nbuilt_for=%s\ncommit=%s\n' "${C_SHA[$n]}" "${C_BUILT[$n]}" "${M_COMMIT[$n]}" > "$s.new" || return 1
+  chmod 0644 "$l.new" "$m.new" "$s.new"
+  mv -f -- "$l.new" "$l" && mv -f -- "$m.new" "$m" && mv -f -- "$s.new" "$s"
+}
+drop_state() { # name of an add-on whose conf is gone
+  local n=${1:?}
+  rm -f -- "${STATE_DIR:?}/$n.list" "${STATE_DIR:?}/$n.manifest" "${STATE_DIR:?}/$n.state"
+}
+
+wait_ready() {
+  local t=0
+  while [ $t -lt $READY_TIMEOUT ]; do
+    if curl -q --noproxy '*' --fail --silent --output /dev/null --max-time 5 "$HEALTH_URL"; then log "keycloak answers on $HEALTH_URL"; return 0; fi
+    sleep 3; t=$((t+3))
+  done
+  return 1
+}
+
+# ---------------------------------------------------------------- sync
+cmd_sync() {
+  local restart=0 dry=0 a
+  for a in "$@"; do case $a in --restart) restart=1 ;; --dry-run) dry=1 ;; *) usage ;; esac; done
+  mkdir -p "$STATE_DIR" "$(dirname "$LOCK")" || die "cannot create $STATE_DIR"
+  mkdir -p -m 0700 "$CACHE_DIR"
+  exec 9> "$LOCK" || die "cannot open $LOCK"
+  flock -n 9 || die "another keycloak-extensions run holds the lock"
+  W=$(mktemp -d "$STATE_DIR/.work.XXXXXX") || die "cannot create a work directory"
+
+  local ver; ver=$(kc_version) || die "cannot read $KC/version.txt (is the keycloak package installed?)"
+  load_confs || die "invalid configuration, nothing changed"
+  load_state
+  local n bad=0 rel p list
+  local -a REMOVED_NAMES=()
+  local -A INSTALLED_SET=() CONF_SET=()
+  for n in "${INSTALLED_NAMES[@]}"; do INSTALLED_SET[$n]=1; done
+  for n in "${CONF_NAMES[@]}"; do CONF_SET[$n]=1; done
+
+  for n in "${CONF_NAMES[@]}"; do
+    if [ "${C_BUILT[$n]}" != "$ver" ]; then
+      err "$n: built_for=${C_BUILT[$n]} but Keycloak $ver is installed: refused. Publish an add-on built for $ver and update $CONF_DIR/$n.conf."
+      bad=1; continue
+    fi
+    if [ -n "${INSTALLED_SET[$n]:-}" ] && [ "$(state_get "$n" sha256)" = "${C_SHA[$n]}" ] && verify_installed "$n"; then
+      log "$n: up to date (${C_SHA[$n]})"; continue
+    fi
+    if fetch "$n" && prepare "$n"; then CHANGED_NAMES+=("$n"); else bad=1; fi
+  done
+  for n in "${INSTALLED_NAMES[@]}"; do [ -n "${CONF_SET[$n]:-}" ] || REMOVED_NAMES+=("$n"); done
+  [ $bad = 0 ] || die "nothing was changed"
+
+  # final ownership: no file may be in two add-ons' lists
+  local -A OWN=() CHG=()
+  for n in "${CHANGED_NAMES[@]}"; do CHG[$n]=1; done
+  for n in "${CONF_NAMES[@]}"; do
+    if [ -n "${CHG[$n]:-}" ]; then
+      list=""; while IFS= read -r rel; do [ -n "$rel" ] && list+="$(dest_of "$rel")"$'\n'; done <<< "${NEWREL[$n]}"
+    else list=${OLDLIST[$n]:-}; fi
+    while IFS= read -r p; do
+      [ -z "$p" ] && continue
+      if [ -n "${OWN[$p]:-}" ] && [ "${OWN[$p]}" != "$n" ]; then err "$n: $p belongs to the add-on '${OWN[$p]}': refused"; bad=1; fi
+      OWN[$p]=$n
+    done <<< "$list"
+  done
+  for n in "${CHANGED_NAMES[@]}"; do
+    while IFS= read -r rel; do
+      [ -z "$rel" ] && continue
+      p=$(dest_of "$rel")
+      if path_through_symlink "$p"; then err "$n: $p is, or lies below, a symlink: refused"; bad=1; fi
+      if [ -d "$p" ] && [ ! -L "$p" ]; then err "$n: $p is a directory: refused"; bad=1; fi
+    done <<< "${NEWREL[$n]}"
+  done
+  [ $bad = 0 ] || die "nothing was changed"
+
+  # the plan
+  local -A INST_SET=() U=()
+  local -a REMOVE_SET=() UNIQ=()
+  for n in "${CHANGED_NAMES[@]}"; do
+    while IFS= read -r rel; do [ -n "$rel" ] && INST_SET[$(dest_of "$rel")]=1; done <<< "${NEWREL[$n]}"
+  done
+  for n in "${CHANGED_NAMES[@]}" "${REMOVED_NAMES[@]}"; do
+    while IFS= read -r p; do [ -n "$p" ] && REMOVE_SET+=("$p"); done <<< "${OLDLIST[$n]:-}"
+  done
+  for p in "${REMOVE_SET[@]}" "${!INST_SET[@]}"; do
+    [ -z "${U[$p]:-}" ] && { U[$p]=1; UNIQ+=("$p"); }
+  done
+  BACKUP_SET=("${UNIQ[@]}")
+
+  if [ ${#CHANGED_NAMES[@]} -eq 0 ] && [ ${#REMOVED_NAMES[@]} -eq 0 ]; then log "nothing to do"; return 0; fi
+  for n in "${CHANGED_NAMES[@]}"; do
+    log "plan: install add-on $n (${C_SHA[$n]}, built for ${C_BUILT[$n]}, commit ${M_COMMIT[$n]})"
+    while IFS= read -r rel; do
+      [ -z "$rel" ] && continue; p=$(dest_of "$rel")
+      if [ -e "$p" ]; then
+        if grep -qxF -- "$p" <<< "${OLDLIST[$n]:-}"; then log "plan:   replace $p"; else log "plan:   replace $p (a file no add-on listed)"; fi
+      else log "plan:   add     $p"; fi
+    done <<< "${NEWREL[$n]}"
+    while IFS= read -r p; do
+      [ -z "$p" ] && continue
+      [ -n "${INST_SET[$p]:-}" ] || log "plan:   remove  $p (of the previous version)"
+    done <<< "${OLDLIST[$n]:-}"
+  done
+  for n in "${REMOVED_NAMES[@]}"; do
+    log "plan: remove add-on $n (its conf is gone)"
+    while IFS= read -r p; do
+      [ -z "$p" ] && continue
+      [ -n "${INST_SET[$p]:-}" ] || log "plan:   remove  $p"
+    done <<< "${OLDLIST[$n]:-}"
+  done
+  if [ $restart = 1 ]; then log "plan: run keycloak-build once, then restart keycloak"; else log "plan: run keycloak-build once"; fi
+  if [ $dry = 1 ]; then log "dry run: nothing was changed (a download stays in the cache)"; return 0; fi
+
+  # checks before the first change
+  [ -f "$KC/conf/keycloak.conf" ] || die "no $KC/conf/keycloak.conf, so keycloak-build cannot run: nothing changed"
+  local have_systemd=0 active=0
+  [ -d /run/systemd/system ] && have_systemd=1
+  if [ $restart = 1 ] && [ $have_systemd = 0 ]; then die "--restart needs systemd: nothing changed"; fi
+  if [ $have_systemd = 1 ] && systemctl is-active --quiet keycloak; then active=1; fi
+  if [ $active = 1 ] && [ $restart = 0 ]; then die "keycloak is running: stop it first, or use --restart. Nothing changed."; fi
+  if [ $active = 1 ]; then log "stopping keycloak"; systemctl stop keycloak || die "cannot stop keycloak: nothing changed"; fi
+
+  if ! swap_files; then
+    [ $active = 1 ] && systemctl start keycloak
+    die "installing failed; the previous files are back"
+  fi
+  touch "$KC/needs-build"; chown keycloak:keycloak "$KC/needs-build"
+  if ! /usr/sbin/keycloak-build; then
+    err "keycloak-build failed with the new add-ons: restoring the previous files"
+    rollback_files
+    touch "$KC/needs-build"
+    if /usr/sbin/keycloak-build; then log "the previous build is restored"
+    else err "the previous build could NOT be restored; keycloak.service will not start until keycloak-build succeeds"; exit 1; fi
+    if [ $active = 1 ]; then systemctl start keycloak && wait_ready || err "keycloak did not come back"; fi
+    exit 1
+  fi
+  for n in "${CHANGED_NAMES[@]}"; do write_state "$n" || die "$n: cannot record the state in $STATE_DIR"; done
+  for n in "${REMOVED_NAMES[@]}"; do drop_state "$n"; done
+  # empty theme directories the removed files leave behind
+  local d
+  for p in "${REMOVE_SET[@]}"; do
+    [ -n "${INST_SET[$p]:-}" ] && continue
+    d=$(dirname -- "$p")
+    while [[ $d == "$KC"/themes/* ]]; do rmdir -- "$d" 2>/dev/null || break; d=$(dirname -- "$d"); done
+  done
+  # keep the cache to the downloads the confs name
+  local c b keep
+  for c in "$CACHE_DIR"/*.tar.gz; do
+    [ -f "$c" ] || continue; b=$(basename -- "$c" .tar.gz); keep=0
+    for n in "${CONF_NAMES[@]}"; do [ "${C_SHA[$n]}" = "$b" ] && keep=1; done
+    [ $keep = 1 ] || rm -f -- "$c"
+  done
+  log "installed: ${CHANGED_NAMES[*]:-none}; removed: ${REMOVED_NAMES[*]:-none}"
+  if [ $restart = 1 ]; then
+    log "restarting keycloak"
+    systemctl restart keycloak || die "cannot restart keycloak (the add-ons are installed and built)"
+    wait_ready || die "keycloak did not answer within ${READY_TIMEOUT}s (the add-ons are installed and built; see: journalctl -u keycloak)"
+  else
+    log "keycloak was not restarted: start it with 'systemctl start keycloak' (or run sync --restart)"
+  fi
+  return 0
+}
+
+# ---------------------------------------------------------------- status
+cmd_status() {
+  local n rc=0 sha built commit files
+  local -A CONF_SET=() INSTALLED_SET=()
+  load_confs || rc=1
+  load_state
+  for n in "${CONF_NAMES[@]}"; do CONF_SET[$n]=1; done
+  for n in "${INSTALLED_NAMES[@]}"; do INSTALLED_SET[$n]=1; done
+  echo "keycloak $(kc_version || echo unknown)"
+  for n in "${CONF_NAMES[@]}"; do
+    if [ -n "${INSTALLED_SET[$n]:-}" ]; then
+      sha=$(state_get "$n" sha256); built=$(state_get "$n" built_for); commit=$(state_get "$n" commit)
+      if verify_installed "$n"; then files="ok($VF_TOTAL)"; else files="mismatch(modified=$VF_BAD,missing=$VF_MISSING,of=$VF_TOTAL)"; rc=1; fi
+      printf '%s sha256=%s built_for=%s commit=%s files=%s' "$n" "$sha" "$built" "$commit" "$files"
+      [ "$sha" = "${C_SHA[$n]}" ] || printf ' pending=conf-sha256-differs(%s)' "${C_SHA[$n]}"
+      [ "$built" = "${C_BUILT[$n]}" ] || printf ' conf-built_for=%s' "${C_BUILT[$n]}"
+      echo
+    else
+      printf '%s sha256=%s built_for=%s files=not-installed pending=run-sync\n' "$n" "${C_SHA[$n]}" "${C_BUILT[$n]}"
+    fi
+  done
+  for n in "${INSTALLED_NAMES[@]}"; do
+    [ -n "${CONF_SET[$n]:-}" ] && continue
+    sha=$(state_get "$n" sha256); built=$(state_get "$n" built_for)
+    printf '%s sha256=%s built_for=%s files=installed conf=removed pending=run-sync-to-remove\n' "$n" "$sha" "$built"
+  done
+  return $rc
+}
+
+[ $# -ge 1 ] || usage
+[ "$(id -u)" = 0 ] || die "run as root"
+case $1 in
+  sync) shift; cmd_sync "$@"; exit $? ;;
+  status) shift; [ $# -eq 0 ] || usage; cmd_status; exit $? ;;
+  *) usage ;;
+esac

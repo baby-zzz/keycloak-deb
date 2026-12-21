@@ -8,7 +8,7 @@ mkdir -p "$work/src" "$work/out"; work=$(cd "$work" && pwd)
 "$root/scripts/fetch-verify.sh" "$v" "$work/src"
 ver="$v-1babyzzz$rev"
 d="$work/pkgroot"; rm -rf "$d"
-mkdir -p "$d/DEBIAN" "$d/opt" "$d/usr/sbin" "$d/usr/lib/systemd/system" "$d/usr/share/doc/keycloak"
+mkdir -p "$d/DEBIAN" "$d/opt" "$d/usr/sbin" "$d/usr/lib/systemd/system" "$d/usr/share/doc/keycloak" "$d/etc/keycloak/extensions.d" "$d/var/lib/keycloak-extensions"
 tar -xzf "$work/src/keycloak-$v.tar.gz" -C "$d/opt" --no-same-owner
 mv "$d/opt/keycloak-$v" "$d/opt/keycloak"
 K="$d/opt/keycloak"
@@ -30,6 +30,7 @@ Source: https://github.com/keycloak/keycloak
 C
 install -m 0644 "$root/packaging/keycloak.service" "$d/usr/lib/systemd/system/keycloak.service"
 install -m 0755 "$root/packaging/keycloak-build" "$d/usr/sbin/keycloak-build"
+install -m 0755 "$root/packaging/keycloak-extensions" "$d/usr/sbin/keycloak-extensions"
 install -m 0644 "$root/packaging/README.Debian" "$d/usr/share/doc/keycloak/README.Debian"
 for s in preinst postinst postrm; do install -m 0755 "$root/packaging/$s" "$d/DEBIAN/$s"; done
 size=$(du -sk "$d/opt" "$d/usr" | awk '{s+=$1} END{print s}')
@@ -41,7 +42,7 @@ Maintainer: Baby Zzz's APT Repository <apt@babyzzz.app>
 Installed-Size: $size
 Section: web
 Priority: optional
-Depends: openjdk-21-jre-headless | java21-runtime-headless, adduser
+Depends: openjdk-21-jre-headless | java21-runtime-headless, adduser, curl
 Suggests: postgresql
 Homepage: https://www.keycloak.org/
 Description: Keycloak $v identity and access management (official release)
@@ -50,6 +51,8 @@ Description: Keycloak $v identity and access management (official release)
  keycloak and a hardened keycloak.service. It never builds, starts or
  restarts Keycloak: every upgrade migrates the database one way, so a person
  does it, with a database dump first. See /usr/share/doc/keycloak/README.Debian.
+ Optional add-ons (provider jars, themes) are installed only when the host
+ opts in with /etc/keycloak/extensions.d/<name>.conf: keycloak-extensions.
 C
 find "$d" -type d -exec chmod 0755 {} +
 dpkg-deb --root-owner-group -Zxz --build "$d" "$work/out/keycloak_${ver}_all.deb"

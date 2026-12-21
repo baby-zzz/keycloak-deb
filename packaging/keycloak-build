@@ -6,6 +6,16 @@ set -e
 [ "$(id -u)" = 0 ] || { echo "run as root" >&2; exit 1; }
 [ -f /opt/keycloak/conf/keycloak.conf ] || { echo "no /opt/keycloak/conf/keycloak.conf (stock file: keycloak.conf.dist)" >&2; exit 1; }
 if [ -d /run/systemd/system ] && systemctl is-active --quiet keycloak; then echo "keycloak is running: stop it first" >&2; exit 1; fi
+# Opt-in add-ons (keycloak-extensions) are built for one Keycloak version: warn, never fail, for the ones whose
+# conf names another version than the one installed now.
+inst=$(head -n1 /opt/keycloak/version.txt 2>/dev/null | awk '{print $NF}')   # "Keycloak - Version 26.8.4"
+for conf in /etc/keycloak/extensions.d/*.conf; do
+  [ -f "$conf" ] || continue
+  bf=$(sed -n 's/^[[:space:]]*built_for[[:space:]]*=[[:space:]]*//p' "$conf" | head -n1 | tr -d '[:space:]')
+  if [ -n "$inst" ] && [ "$bf" != "$inst" ]; then
+    echo "keycloak-build: WARNING: add-on '$(basename "$conf" .conf)' was built for Keycloak ${bf:-?}, but $inst is installed. The maintainer should publish an add-on built for $inst and update $conf, then run 'keycloak-extensions sync'." >&2
+  fi
+done
 chown -R keycloak:keycloak /opt/keycloak
 cd /opt/keycloak
 runuser -u keycloak -- /opt/keycloak/bin/kc.sh build
