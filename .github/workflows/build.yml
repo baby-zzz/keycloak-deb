@@ -2,7 +2,7 @@ name: build
 
 on:
   schedule:
-    - cron: '29 2 * * *'   # daily; packages only when keycloak/keycloak has a release of KEYCLOAK_SERIES we have not packaged
+    - cron: '29 * * * *'   # daily; packages only when keycloak/keycloak has a release of KEYCLOAK_SERIES we have not packaged
   workflow_dispatch:
     inputs:
       version:
