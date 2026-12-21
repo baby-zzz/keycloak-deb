@@ -1,0 +1,27 @@
+#!/bin/sh
+set -e
+# Never starts, restarts or builds Keycloak: every upgrade migrates the database one way, so a person does it.
+case "$1" in
+configure)
+  if ! getent passwd keycloak >/dev/null; then
+    if getent group keycloak >/dev/null; then g="--ingroup keycloak"; else g="--group"; fi
+    # shellcheck disable=SC2086
+    adduser --system $g --home /opt/keycloak --no-create-home --shell /usr/sbin/nologin --gecos "Keycloak" keycloak
+  fi
+  install -d -o keycloak -g keycloak -m 0750 /opt/keycloak/data
+  chown -R keycloak:keycloak /opt/keycloak
+  # Whatever was built before (the host's conf, an older release) is gone with the files of the old release: the
+  # tarball's stock build is back. "start --optimized" would run that stock build (default database!), so the unit
+  # refuses to start (ExecStartPre) until keycloak-build has built it with the host's conf/keycloak.conf.
+  : > /opt/keycloak/needs-build
+  chown keycloak:keycloak /opt/keycloak/needs-build
+  if [ -n "${2:-}" ]; then
+    echo "keycloak: upgraded from $2. Keycloak was NOT restarted and is NOT built for this version; keycloak.service will not start until you run keycloak-build." >&2
+    echo "keycloak: stop it, dump the database, run 'keycloak-build', start it (README.Debian)." >&2
+  else
+    echo "keycloak: installed. Write /opt/keycloak/conf/keycloak.conf (stock file: keycloak.conf.dist), run 'keycloak-build', then start it." >&2
+  fi
+  if [ -d /run/systemd/system ]; then systemctl daemon-reload || true; fi
+  ;;
+esac
+exit 0

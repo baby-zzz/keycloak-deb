@@ -1,0 +1,13 @@
+#!/bin/sh
+# Runs "kc.sh build" as user keycloak with this host's conf/keycloak.conf, then clears the marker that keeps
+# keycloak.service from starting an unbuilt (stock) Keycloak. Run it as root after every install or upgrade,
+# with Keycloak stopped and the database dumped.
+set -e
+[ "$(id -u)" = 0 ] || { echo "run as root" >&2; exit 1; }
+[ -f /opt/keycloak/conf/keycloak.conf ] || { echo "no /opt/keycloak/conf/keycloak.conf (stock file: keycloak.conf.dist)" >&2; exit 1; }
+if [ -d /run/systemd/system ] && systemctl is-active --quiet keycloak; then echo "keycloak is running: stop it first" >&2; exit 1; fi
+chown -R keycloak:keycloak /opt/keycloak
+cd /opt/keycloak
+runuser -u keycloak -- /opt/keycloak/bin/kc.sh build
+rm -f /opt/keycloak/needs-build
+echo "keycloak-build: built $(cat /opt/keycloak/version.txt). Start it with: systemctl start keycloak"

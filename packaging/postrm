@@ -1,0 +1,10 @@
+#!/bin/sh
+set -e
+# Remove and purge leave /opt/keycloak's host files (conf/keycloak.conf, data/, providers/, themes/), the user
+# and the group alone: they hold the host's configuration and Keycloak's data.
+case "$1" in
+remove|purge)
+  if [ -d /run/systemd/system ]; then systemctl daemon-reload || true; fi
+  ;;
+esac
+exit 0

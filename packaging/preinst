@@ -1,0 +1,12 @@
+#!/bin/sh
+set -e
+# A first install over an /opt/keycloak that no package owns (a hand-unpacked tarball) would mix the old release's
+# jars with the new ones, and a package must not touch a host's conf/, providers/, themes/ it does not know.
+# Move the old directory aside first (see /usr/share/doc/keycloak/README.Debian, "Adopting an existing install").
+if [ "$1" = install ] && [ -z "${2:-}" ] && [ -e /opt/keycloak/bin/kc.sh ] && ! dpkg-query -S /opt/keycloak/bin/kc.sh >/dev/null 2>&1; then
+  echo "keycloak: /opt/keycloak already exists and belongs to no package." >&2
+  echo "keycloak: stop Keycloak, take a database dump, 'mv /opt/keycloak /opt/keycloak-<old version>', install again," >&2
+  echo "keycloak: then copy conf/keycloak.conf, conf/truststores, providers/ and themes/ back (README.Debian)." >&2
+  exit 1
+fi
+exit 0

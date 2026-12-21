@@ -1,0 +1,159 @@
+name: build
+
+on:
+  schedule:
+    - cron: '29 2 * * *'   # daily; packages only when keycloak/keycloak has a release of KEYCLOAK_SERIES we have not packaged
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Keycloak version to package (empty = newest release of KEYCLOAK_SERIES in config.env; must be in that series)'
+        required: false
+        default: ''
+      revision:
+        description: 'Packaging revision N in <upstream>-1babyzzzN (raise it to rebuild a version already released)'
+        required: false
+        default: '1'
+
+permissions: {}
+
+concurrency:
+  group: build
+  cancel-in-progress: false
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+      tag: ${{ steps.v.outputs.tag }}
+      revision: ${{ steps.v.outputs.revision }}
+      build: ${{ steps.v.outputs.build }}
+      prev_tag: ${{ steps.v.outputs.prev_tag }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - id: v
+        env:
+          GH_TOKEN: ${{ github.token }}
+          IN_VERSION: ${{ inputs.version }}
+          IN_REVISION: ${{ inputs.revision }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          version="${IN_VERSION:-$(scripts/latest.sh)}"
+          revision="${IN_REVISION:-1}"
+          . ./config.env
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "bad version '$version'" >&2; exit 1; }
+          [[ "$version" == "$KEYCLOAK_SERIES".* ]] || { echo "version $version is outside KEYCLOAK_SERIES $KEYCLOAK_SERIES (change config.env on purpose)" >&2; exit 1; }
+          [[ "$revision" =~ ^[0-9]+$ ]] || { echo "bad revision '$revision'" >&2; exit 1; }
+          tag="v${version}-1babyzzz${revision}"
+          if gh api "repos/$REPO/releases/tags/$tag" >/dev/null 2>&1; then
+            build=false; echo "Release $tag exists: nothing to do."
+          else
+            build=true; echo "Will package $tag."
+          fi
+          # the newest earlier package release, for the upgrade test (empty on the very first release)
+          prev=$(gh api "repos/$REPO/releases?per_page=20" --jq "[.[]|select(.draft==false and .tag_name!=\"$tag\")][0].tag_name // empty")
+          { echo "version=$version"; echo "revision=$revision"; echo "tag=$tag"; echo "build=$build"; echo "prev_tag=$prev"; } >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: check
+    if: needs.check.outputs.build == 'true'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Verify the sha1 and the signature, build the package
+        env:
+          VERSION: ${{ needs.check.outputs.version }}
+          REVISION: ${{ needs.check.outputs.revision }}
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq gnupg gpgv curl
+          scripts/build.sh "$VERSION" "$REVISION" "$RUNNER_TEMP/work"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: debs
+          path: ${{ runner.temp }}/work/out/*.deb
+          if-no-files-found: error
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: upstream-checksums
+          path: |
+            ${{ runner.temp }}/work/src/keycloak-*.tar.gz.sha1
+            ${{ runner.temp }}/work/src/keycloak-*.tar.gz.asc
+          if-no-files-found: error
+
+  test:
+    needs: [check, build]
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: debs
+          path: debs
+      - name: Install in a clean Ubuntu container and check
+        env:
+          VERSION: ${{ needs.check.outputs.version }}
+          PREV_TAG: ${{ needs.check.outputs.prev_tag }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir -p t prev && cp debs/keycloak_*_all.deb t/
+          if [ -n "$PREV_TAG" ]; then gh release download "$PREV_TAG" --repo "$GITHUB_REPOSITORY" -p 'keycloak_*_all.deb' -D prev; fi
+          image=ubuntu:26.04
+          docker pull "$image"
+          echo "Testing in $image"
+          docker run --rm -v "$PWD/t:/debs:ro" -v "$PWD/prev:/prev:ro" -v "$PWD/scripts:/repo:ro" "$image" bash /repo/test-install.sh "$VERSION"
+
+  release:
+    needs: [check, build, test]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Create the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.check.outputs.tag }}
+          VERSION: ${{ needs.check.outputs.version }}
+        run: |
+          set -euo pipefail
+          cd dist
+          sha256sum ./*.deb | sed 's# \./# #' > SHA256SUMS
+          cat SHA256SUMS
+          notes="Keycloak $VERSION repackaged from the official keycloak/keycloak release tarball (architecture all). Before packaging, the tarball's sha1 was checked against the value published next to it (attached) and its detached signature (attached, .asc) against the pinned Keycloak Bot key. The package never builds, starts or restarts Keycloak. Checksums of the package: SHA256SUMS."
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "keycloak $TAG" --notes "$notes" ./*.deb ./*.tar.gz.sha1 ./*.tar.gz.asc SHA256SUMS
+      # Publish right away instead of waiting for baby-zzz/apt's 6-hourly pull. The token (fine-grained, Contents
+      # read/write on baby-zzz/apt only, expires 2027-12-21; copy in OpenBao owner/github/apt-dispatch-token) is the
+      # only secret in this repository and only this step reads it.
+      - name: Tell baby-zzz/apt to publish
+        env:
+          GH_TOKEN: ${{ secrets.APT_DISPATCH_TOKEN }}
+          TAG: ${{ needs.check.outputs.tag }}
+        run: |
+          set -euo pipefail
+          gh api repos/baby-zzz/apt/dispatches -f event_type=package-released -f "client_payload[source]=$GITHUB_REPOSITORY" -f "client_payload[tag]=$TAG"

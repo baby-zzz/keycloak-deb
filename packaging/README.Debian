@@ -1,0 +1,54 @@
+keycloak for Debian/Ubuntu (https://github.com/baby-zzz/keycloak-deb)
+=====================================================================
+
+What the package does: unpacks the official Keycloak release into /opt/keycloak, creates the system user and group
+keycloak, creates /opt/keycloak/data (0750), owns /opt/keycloak as keycloak and installs keycloak.service.
+
+What it never does: configure, build, start, restart or enable Keycloak. Every Keycloak upgrade migrates the database
+schema on the first start and cannot go back, so a person does it, with a database dump first.
+
+Host files the package leaves alone
+-----------------------------------
+conf/keycloak.conf and conf/cache-ispn.xml are NOT in the package (the stock files are conf/*.dist). providers/ and
+themes/ hold only the tarball's README.md; your jars and themes there are not owned by the package and stay. Same for
+conf/truststores and data/. Only the files of the release itself (bin/, lib/, version.txt, ...) are replaced.
+
+Upgrade
+-------
+  1. systemctl stop keycloak        (or let your usual maintenance window do it)
+  2. dump the database (the rollback)     e.g. sudo -u postgres pg_dump -Fc keycloak > keycloak-<old>-before-<new>.dump
+  3. apt-get install keycloak             (sets /opt/keycloak/needs-build: keycloak.service will not start until step 4)
+  4. keycloak-build                       (kc.sh build as user keycloak with your conf/keycloak.conf, then clears the marker)
+  5. systemctl start keycloak
+  Providers and themes built for the old version may need a rebuild for the new one.
+Rollback: stop, restore the dump into an emptied database, apt-get install --allow-downgrades keycloak=<old>, build,
+start.
+
+Adopting an existing hand-unpacked /opt/keycloak
+------------------------------------------------
+The package refuses to install over a directory it does not own (stale jars of the old release would stay in lib/).
+  1. stop Keycloak, take a database dump
+  2. mv /opt/keycloak /opt/keycloak-<old version>
+  3. apt-get install keycloak
+  4. cp -a /opt/keycloak-<old>/conf/keycloak.conf /opt/keycloak/conf/ ; cp -a /opt/keycloak-<old>/conf/truststores/. /opt/keycloak/conf/truststores/
+     cp -a (your jars) /opt/keycloak/providers/ ; cp -a (your themes) /opt/keycloak/themes/ ; chown -R keycloak:keycloak /opt/keycloak
+  5. keycloak-build, start, check, then delete /opt/keycloak-<old> when sure.
+An existing /etc/systemd/system/keycloak.service wins over the package's unit in /usr/lib/systemd/system; compare them,
+then keep it, or delete it and put differences (JAVA_HOME, listen address) in a drop-in.
+
+Hold it back from unattended upgrades
+-------------------------------------
+/etc/apt/preferences.d/keycloak-hold:
+    Package: keycloak
+    Pin: origin baby-zzz.github.io
+    Pin-Priority: 1001      (our repo may offer it, nothing installs it by itself: see the blacklist)
+/etc/apt/apt.conf.d/52unattended-upgrades-keycloak:
+    Unattended-Upgrade::Package-Blacklist { "keycloak"; };
+Optionally also: apt-mark hold keycloak   (then even a manual "apt-get upgrade" skips it until "apt-mark unhold keycloak").
+
+The needs-build marker
+----------------------
+An install or upgrade puts the tarball's stock build (default settings, default database) back in lib/quarkus.
+"kc.sh start --optimized" would run that build and ignore changed build-time options such as db=, so the package
+creates /opt/keycloak/needs-build and the unit's ExecStartPre refuses to start until keycloak-build has run. A host
+that keeps its own /etc/systemd/system/keycloak.service does not get this guard: build by hand after every upgrade.

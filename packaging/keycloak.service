@@ -1,0 +1,51 @@
+# /usr/lib/systemd/system/keycloak.service (package keycloak; a unit or drop-in in /etc/systemd/system wins over it)
+# Runs as the system user "keycloak" (no login shell). /opt/keycloak stays keycloak:keycloak, but the service sees
+# it read-only except /opt/keycloak/data (tmp, transaction logs). Re-running "kc.sh build" or adding providers/themes
+# is done by an admin from a shell, not by the service, so it does not need write access to lib/, conf/, themes/.
+# KC_BOOTSTRAP_ADMIN_* (only used when the master realm has no admin yet) live in /etc/keycloak/bootstrap.env,
+# root:root 0600, read by systemd before dropping privileges; never put them in this world-readable unit.
+[Unit]
+Description=Keycloak Server
+After=network.target postgresql.service
+
+[Service]
+Type=simple
+User=keycloak
+Group=keycloak
+EnvironmentFile=-/etc/keycloak/bootstrap.env
+# java comes from PATH (the package depends on a Java 21 runtime); to pick another JDK add a drop-in with
+# Environment="JAVA_HOME=/usr/lib/jvm/<jdk>"
+# The package sets /opt/keycloak/needs-build on install and upgrade; "keycloak-build" (kc.sh build with this host's
+# conf/keycloak.conf, as user keycloak) removes it. Until then a start fails here, instead of running the stock build.
+ExecStartPre=/usr/bin/test ! -e /opt/keycloak/needs-build
+ExecStart=/opt/keycloak/bin/kc.sh start --optimized --http-enabled=true --http-port=8080
+TimeoutStartSec=600
+TimeoutStopSec=600
+Restart=always
+RestartSec=5s
+UMask=0027
+
+# Hardening. No MemoryDenyWriteExecute: the JVM JIT needs writable+executable memory. Port 8080 needs no capability.
+ReadWritePaths=/opt/keycloak/data
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+SystemCallArchitectures=native
+
+[Install]
+WantedBy=multi-user.target
