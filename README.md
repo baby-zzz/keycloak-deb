@@ -1,6 +1,6 @@
 # keycloak-deb
 
-Debian/Ubuntu package `keycloak` (`Architecture: all`) built from the **official Keycloak release tarball**, published through Baby Zzz's signed APT repository (https://github.com/baby-zzz/apt, https://baby-zzz.github.io/apt/).
+Debian/Ubuntu package `keycloak` (`Architecture: all`) built from the **official Keycloak release tarball**, published through Baby Zzz's signed APT repository (https://github.com/baby-zzz/apt, https://apt.babyzzz.app/).
 
 - Version `<upstream>-1babyzzz<N>`, e.g. `26.8.3-1babyzzz1`.
 - Installs the release into `/opt/keycloak` (user and group `keycloak`, `/opt/keycloak/data` 0750), the hardened unit `/usr/lib/systemd/system/keycloak.service`, and `/usr/sbin/keycloak-build`.
@@ -55,7 +55,7 @@ Optional add-ons (provider jars and themes) can be installed **by the host's own
 
 ```
 Package: keycloak
-Pin: origin baby-zzz.github.io
+Pin: origin apt.babyzzz.app
 Pin-Priority: 1001
 ```
 

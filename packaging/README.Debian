@@ -61,7 +61,7 @@ Hold it back from unattended upgrades
 -------------------------------------
 /etc/apt/preferences.d/keycloak-hold:
     Package: keycloak
-    Pin: origin baby-zzz.github.io
+    Pin: origin apt.babyzzz.app
     Pin-Priority: 1001      (our repo may offer it, nothing installs it by itself: see the blacklist)
 /etc/apt/apt.conf.d/52unattended-upgrades-keycloak:
     Unattended-Upgrade::Package-Blacklist { "keycloak"; };
