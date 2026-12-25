@@ -10,7 +10,7 @@ on:
         required: false
         default: ''
       revision:
-        description: 'Packaging revision N in <upstream>-1babyzzzN (raise it to rebuild a version already released)'
+        description: 'Packaging revision N in <upstream>-N (raise it to rebuild a version already released)'
         required: false
         default: '1'
 
@@ -49,9 +49,13 @@ jobs:
           [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "bad version '$version'" >&2; exit 1; }
           [[ "$version" == "$KEYCLOAK_SERIES".* ]] || { echo "version $version is outside KEYCLOAK_SERIES $KEYCLOAK_SERIES (change config.env on purpose)" >&2; exit 1; }
           [[ "$revision" =~ ^[0-9]+$ ]] || { echo "bad revision '$revision'" >&2; exit 1; }
-          tag="v${version}-1babyzzz${revision}"
+          tag="v${version}-${revision}"
+          # Releases up to 2026-12-23 were <upstream>-1babyzzzN, which dpkg sorts above <upstream>-1: such a version needs revision 2 or higher.
+          legacy=$(gh api "repos/$REPO/git/matching-refs/tags/v${version}-1babyzzz" --jq length)
           if gh api "repos/$REPO/releases/tags/$tag" >/dev/null 2>&1; then
             build=false; echo "Release $tag exists: nothing to do."
+          elif [ "$legacy" -gt 0 ] && [ "$revision" -lt 2 ]; then
+            build=false; echo "$version is released as -1babyzzzN: nothing to do (rebuild it with revision 2 or higher)."
           else
             build=true; echo "Will package $tag."
           fi

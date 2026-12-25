@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
 # build.sh <version> <revision> <workdir>: fetches and verifies the upstream tarball and packages
-# keycloak_<version>-1babyzzz<revision>_all.deb into <workdir>/out. No compilation (Keycloak is Java).
+# keycloak_<version>-<revision>_all.deb into <workdir>/out. No compilation (Keycloak is Java).
 set -euo pipefail
 v="$1"; rev="$2"; work="$3"
 root="$(cd "$(dirname "$0")/.." && pwd)"
 mkdir -p "$work/src" "$work/out"; work=$(cd "$work" && pwd)
 "$root/scripts/fetch-verify.sh" "$v" "$work/src"
-ver="$v-1babyzzz$rev"
+ver="$v-$rev"
 d="$work/pkgroot"; rm -rf "$d"
 mkdir -p "$d/DEBIAN" "$d/opt" "$d/usr/sbin" "$d/usr/lib/systemd/system" "$d/usr/share/doc/keycloak" "$d/etc/keycloak/extensions.d" "$d/var/lib/keycloak-extensions"
 tar -xzf "$work/src/keycloak-$v.tar.gz" -C "$d/opt" --no-same-owner

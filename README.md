@@ -2,7 +2,7 @@
 
 Debian/Ubuntu package `keycloak` (`Architecture: all`) built from the **official Keycloak release tarball**, published through Baby Zzz's signed APT repository (https://github.com/baby-zzz/apt, https://apt.babyzzz.app/).
 
-- Version `<upstream>-1babyzzz<N>`, e.g. `26.8.3-1babyzzz1`.
+- Version `<upstream>-<N>`, e.g. `26.8.5-1`.
 - Installs the release into `/opt/keycloak` (user and group `keycloak`, `/opt/keycloak/data` 0750), the hardened unit `/usr/lib/systemd/system/keycloak.service`, and `/usr/sbin/keycloak-build`.
 - Depends on a Java 21 runtime (`openjdk-21-jre-headless | java21-runtime-headless`).
 - **Never builds, starts, restarts or enables Keycloak**, on install or upgrade. Every Keycloak upgrade migrates the database one way, so a person does it, with a database dump first. After an install or upgrade `/opt/keycloak/needs-build` exists and the unit refuses to start until `keycloak-build` has run (it runs `kc.sh build` as user `keycloak` with the host's `conf/keycloak.conf`).
